@@ -1,0 +1,34 @@
+# .NET build output
+[Bb]in/
+[Oo]bj/
+
+# Local NuGet package cache
+.nuget-packages/
+*.nupkg
+*.snupkg
+
+# Test output
+TestResults/
+*.trx
+artifacts/
+*.tmp
+
+# IDE and user-specific files
+.vs/
+.idea/
+*.user
+*.suo
+
+# Local configuration and secrets
+.env
+.env.*
+!.env.example
+appsettings.json
+appsettings.*.local.json
+secrets.json
+
+# Logs and operating system files
+*.log
+Thumbs.db
+Desktop.ini
+.DS_Store
