@@ -9,12 +9,12 @@ Set-Content -LiteralPath $configPath -Encoding utf8 -Value '{"Databases":[]}'
 
 $isAssembly = [System.IO.Path]::GetExtension($serverPath).Equals(".dll", [System.StringComparison]::OrdinalIgnoreCase)
 $startInfo = if ($isAssembly) { [System.Diagnostics.ProcessStartInfo]::new("dotnet") } else { [System.Diagnostics.ProcessStartInfo]::new($serverPath) }
-if ($isAssembly) { $startInfo.ArgumentList.Add($serverPath) }
+if ($isAssembly) { $startInfo.Arguments = '"' + $serverPath + '"' }
 $startInfo.UseShellExecute = $false
 $startInfo.RedirectStandardInput = $true
 $startInfo.RedirectStandardOutput = $true
 $startInfo.RedirectStandardError = $true
-$startInfo.Environment["DATABASE_DDL_MCP_CONFIG"] = $configPath
+$startInfo.EnvironmentVariables["DATABASE_DDL_MCP_CONFIG"] = $configPath
 
 $process = [System.Diagnostics.Process]::new()
 $process.StartInfo = $startInfo

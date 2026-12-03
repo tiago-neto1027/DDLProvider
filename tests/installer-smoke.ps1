@@ -61,7 +61,9 @@ function Invoke-Installer {
     $startInfo.FileName = $Executable
     $startInfo.UseShellExecute = $false
     $startInfo.CreateNoWindow = $true
-    foreach ($argument in $Arguments) { [void] $startInfo.ArgumentList.Add($argument) }
+    # NSIS treats /D= as the final command-line parameter and reads its path
+    # through the end of the command line, including spaces, without quotes.
+    $startInfo.Arguments = $Arguments -join ' '
     $process = [System.Diagnostics.Process]::Start($startInfo)
     try {
         $process.WaitForExit()
@@ -103,7 +105,7 @@ public static class InstallerSmokeNative {
         if (-not $process.WaitForExit(10000)) { throw 'Installer did not close after cancellation.' }
     }
     finally {
-        if (-not $process.HasExited) { $process.Kill($true) }
+        if (-not $process.HasExited) { $process.Kill() }
         $process.Dispose()
     }
 }
@@ -115,8 +117,8 @@ function Invoke-AppSelfTestWithoutDotnet {
     $startInfo.FileName = $Executable
     $startInfo.UseShellExecute = $false
     $startInfo.CreateNoWindow = $true
-    $startInfo.Environment['PATH'] = "$env:SystemRoot\System32"
-    [void] $startInfo.ArgumentList.Add('--self-test')
+    $startInfo.EnvironmentVariables['PATH'] = "$env:SystemRoot\System32"
+    $startInfo.Arguments = '--self-test'
     $process = [System.Diagnostics.Process]::Start($startInfo)
     try {
         $process.WaitForExit()
