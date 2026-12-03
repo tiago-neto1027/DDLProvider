@@ -14,9 +14,9 @@ public sealed class SqlServerProvider : IDatabaseProvider
     {
         var sql = kind switch
         {
-            DatabaseObjectKind.Table => "SELECT s.name + N'.' + t.name FROM sys.tables t JOIN sys.schemas s ON s.schema_id=t.schema_id WHERE t.is_ms_shipped=0 ORDER BY s.name,t.name",
-            DatabaseObjectKind.Procedure => "SELECT s.name + N'.' + p.name FROM sys.procedures p JOIN sys.schemas s ON s.schema_id=p.schema_id WHERE p.is_ms_shipped=0 ORDER BY s.name,p.name",
-            DatabaseObjectKind.Function => "SELECT s.name + N'.' + o.name FROM sys.objects o JOIN sys.schemas s ON s.schema_id=o.schema_id WHERE o.is_ms_shipped=0 AND o.type IN ('FN','IF','TF','FS','FT') ORDER BY s.name,o.name",
+            DatabaseObjectKind.Table => "SELECT s.name, t.name FROM sys.tables t JOIN sys.schemas s ON s.schema_id=t.schema_id WHERE t.is_ms_shipped=0 ORDER BY s.name,t.name",
+            DatabaseObjectKind.Procedure => "SELECT s.name, p.name FROM sys.procedures p JOIN sys.schemas s ON s.schema_id=p.schema_id WHERE p.is_ms_shipped=0 ORDER BY s.name,p.name",
+            DatabaseObjectKind.Function => "SELECT s.name, o.name FROM sys.objects o JOIN sys.schemas s ON s.schema_id=o.schema_id WHERE o.is_ms_shipped=0 AND o.type IN ('FN','IF','TF','FS','FT') ORDER BY s.name,o.name",
             _ => throw new ArgumentOutOfRangeException(nameof(kind))
         };
 
@@ -27,7 +27,7 @@ public sealed class SqlServerProvider : IDatabaseProvider
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
-            results.Add(reader.GetString(0));
+            results.Add(SqlIdentifiers.FormatSqlServerObjectName(reader.GetString(0), reader.GetString(1)));
         }
 
         return results;
@@ -66,17 +66,70 @@ public sealed class SqlServerProvider : IDatabaseProvider
             }
         }
 
+        var unsupportedFeature = await FindUnsupportedTableFeatureAsync(connection, schema, table, cancellationToken);
+        if (unsupportedFeature is not null)
+        {
+            throw new NotSupportedException($"The SQL Server table uses unsupported feature '{unsupportedFeature}'. The MCP did not return partial DDL.");
+        }
+
         var fullName = SqlIdentifiers.QuoteSqlServer(schema) + "." + SqlIdentifiers.QuoteSqlServer(table);
         var columns = await ReadColumnsAsync(connection, schema, table, cancellationToken);
-        var constraints = await ReadConstraintsAsync(connection, schema, table, cancellationToken);
-        var indexes = await ReadIndexesAsync(connection, schema, table, cancellationToken);
+        var postCreateStatements = new List<string>();
+        var constraints = await ReadConstraintsAsync(connection, schema, table, postCreateStatements, cancellationToken);
+        var indexes = await ReadIndexesAsync(connection, schema, table, postCreateStatements, cancellationToken);
         var definitions = columns.Select(column => "    " + column.ToDdl()).Concat(constraints.Select(item => "    " + item));
         var script = $"CREATE TABLE {fullName}{Environment.NewLine}({Environment.NewLine}{string.Join("," + Environment.NewLine, definitions)}{Environment.NewLine});";
+        if (postCreateStatements.Count > 0)
+        {
+            script += Environment.NewLine + Environment.NewLine + string.Join(Environment.NewLine, postCreateStatements);
+        }
         if (indexes.Count > 0)
         {
             script += Environment.NewLine + Environment.NewLine + string.Join(Environment.NewLine + Environment.NewLine, indexes);
         }
         return script;
+    }
+
+    private static async Task<string?> FindUnsupportedTableFeatureAsync(SqlConnection connection, string schema, string table, CancellationToken cancellationToken)
+    {
+        const string query = """
+            SELECT CASE
+                WHEN t.is_memory_optimized = 1 THEN N'memory-optimized storage'
+                WHEN t.temporal_type <> 0 THEN N'system-versioned temporal behavior'
+                WHEN t.is_filetable = 1 THEN N'FileTable behavior'
+                WHEN t.is_node = 1 OR t.is_edge = 1 THEN N'graph table behavior'
+                WHEN EXISTS (
+                    SELECT 1 FROM sys.columns c
+                    LEFT JOIN sys.default_constraints dc ON dc.parent_object_id=c.object_id AND dc.parent_column_id=c.column_id
+                    WHERE c.object_id=t.object_id AND
+                        (c.generated_always_type <> 0 OR c.encryption_type IS NOT NULL OR c.is_hidden = 1 OR
+                         c.is_filestream = 1 OR c.is_masked = 1 OR c.xml_collection_id <> 0 OR
+                         c.rule_object_id <> 0 OR (c.default_object_id <> 0 AND dc.object_id IS NULL)))
+                    THEN N'advanced or bound column metadata'
+                WHEN EXISTS (
+                    SELECT 1 FROM sys.indexes i
+                    WHERE i.object_id=t.object_id AND i.index_id > 0 AND i.is_hypothetical = 0 AND i.type NOT IN (1,2))
+                    THEN N'specialized or non-rowstore index'
+                WHEN EXISTS (
+                    SELECT 1 FROM sys.partitions p
+                    WHERE p.object_id=t.object_id AND p.data_compression <> 0)
+                    THEN N'compressed storage'
+                WHEN EXISTS (
+                    SELECT 1 FROM sys.indexes i JOIN sys.data_spaces ds ON ds.data_space_id=i.data_space_id
+                    WHERE i.object_id=t.object_id AND ds.type = 'PS')
+                    THEN N'partitioned storage'
+                ELSE NULL
+            END
+            FROM sys.tables t
+            JOIN sys.schemas s ON s.schema_id=t.schema_id
+            WHERE s.name=@schema AND t.name=@table
+            """;
+
+        await using var command = new SqlCommand(query, connection);
+        command.Parameters.AddWithValue("@schema", schema);
+        command.Parameters.AddWithValue("@table", table);
+        var result = await command.ExecuteScalarAsync(cancellationToken);
+        return result is null or DBNull ? null : Convert.ToString(result, CultureInfo.InvariantCulture);
     }
 
     private static async Task<List<ColumnInfo>> ReadColumnsAsync(SqlConnection connection, string schema, string table, CancellationToken cancellationToken)
@@ -117,10 +170,10 @@ public sealed class SqlServerProvider : IDatabaseProvider
         return columns;
     }
 
-    private static async Task<List<string>> ReadConstraintsAsync(SqlConnection connection, string schema, string table, CancellationToken cancellationToken)
+    private static async Task<List<string>> ReadConstraintsAsync(SqlConnection connection, string schema, string table, List<string> postCreateStatements, CancellationToken cancellationToken)
     {
         const string keys = """
-            SELECT kc.name, kc.type_desc, i.type_desc,
+            SELECT kc.name, kc.type_desc, i.type_desc, i.is_disabled,
                    STRING_AGG(QUOTENAME(c.name) + CASE WHEN ic.is_descending_key=1 THEN N' DESC' ELSE N' ASC' END, N', ')
                        WITHIN GROUP (ORDER BY ic.key_ordinal)
             FROM sys.key_constraints kc
@@ -130,7 +183,7 @@ public sealed class SqlServerProvider : IDatabaseProvider
             JOIN sys.index_columns ic ON ic.object_id=i.object_id AND ic.index_id=i.index_id AND ic.key_ordinal>0
             JOIN sys.columns c ON c.object_id=ic.object_id AND c.column_id=ic.column_id
             WHERE s.name=@schema AND t.name=@table
-            GROUP BY kc.name,kc.type_desc,i.type_desc
+            GROUP BY kc.name,kc.type_desc,i.type_desc,i.is_disabled
             ORDER BY kc.name
             """;
         var constraints = new List<string>();
@@ -143,12 +196,18 @@ public sealed class SqlServerProvider : IDatabaseProvider
             {
                 var kind = reader.GetString(1) == "PRIMARY_KEY_CONSTRAINT" ? "PRIMARY KEY" : "UNIQUE";
                 var clustered = reader.GetString(2) == "CLUSTERED" ? " CLUSTERED" : " NONCLUSTERED";
-                constraints.Add($"CONSTRAINT {SqlIdentifiers.QuoteSqlServer(reader.GetString(0))} {kind}{clustered} ({reader.GetString(3)})");
+                var name = reader.GetString(0);
+                constraints.Add($"CONSTRAINT {SqlIdentifiers.QuoteSqlServer(name)} {kind}{clustered} ({reader.GetString(4)})");
+                if (reader.GetBoolean(3))
+                {
+                    var fullName = SqlIdentifiers.QuoteSqlServer(schema) + "." + SqlIdentifiers.QuoteSqlServer(table);
+                    postCreateStatements.Add($"ALTER INDEX {SqlIdentifiers.QuoteSqlServer(name)} ON {fullName} DISABLE;");
+                }
             }
         }
 
         const string checks = """
-            SELECT cc.name, cc.definition, cc.is_not_trusted, cc.is_not_for_replication
+            SELECT cc.name, cc.definition, cc.is_not_trusted, cc.is_not_for_replication, cc.is_disabled
             FROM sys.check_constraints cc
             JOIN sys.tables t ON t.object_id=cc.parent_object_id
             JOIN sys.schemas s ON s.schema_id=t.schema_id
@@ -161,14 +220,24 @@ public sealed class SqlServerProvider : IDatabaseProvider
             await using var reader = await command.ExecuteReaderAsync(cancellationToken);
             while (await reader.ReadAsync(cancellationToken))
             {
-                _ = reader.GetBoolean(2);
+                var notTrusted = reader.GetBoolean(2);
                 var notForReplication = reader.GetBoolean(3) ? " NOT FOR REPLICATION" : "";
-                constraints.Add($"CONSTRAINT {SqlIdentifiers.QuoteSqlServer(reader.GetString(0))} CHECK{notForReplication} {reader.GetString(1)}");
+                var name = reader.GetString(0);
+                var definition = $"CONSTRAINT {SqlIdentifiers.QuoteSqlServer(name)} CHECK{notForReplication} {reader.GetString(1)}";
+                if (notTrusted || reader.GetBoolean(4))
+                {
+                    var fullName = SqlIdentifiers.QuoteSqlServer(schema) + "." + SqlIdentifiers.QuoteSqlServer(table);
+                    var validation = notTrusted ? "NOCHECK" : "CHECK";
+                    postCreateStatements.Add($"ALTER TABLE {fullName} WITH {validation} ADD {definition};");
+                    if (reader.GetBoolean(4)) postCreateStatements.Add($"ALTER TABLE {fullName} NOCHECK CONSTRAINT {SqlIdentifiers.QuoteSqlServer(name)};");
+                }
+                else constraints.Add(definition);
             }
         }
 
         const string foreignKeys = """
             SELECT fk.name, fk.delete_referential_action_desc, fk.update_referential_action_desc, fk.is_not_trusted, fk.is_not_for_replication,
+                   fk.is_disabled,
                    rs.name, rt.name,
                    STRING_AGG(QUOTENAME(pc.name), N', ') WITHIN GROUP (ORDER BY fkc.constraint_column_id),
                    STRING_AGG(QUOTENAME(rc.name), N', ') WITHIN GROUP (ORDER BY fkc.constraint_column_id)
@@ -182,7 +251,7 @@ public sealed class SqlServerProvider : IDatabaseProvider
             JOIN sys.columns rc ON rc.object_id=fkc.referenced_object_id AND rc.column_id=fkc.referenced_column_id
             WHERE ps.name=@schema AND pt.name=@table
             GROUP BY fk.name,fk.delete_referential_action_desc,fk.update_referential_action_desc,fk.is_not_trusted,
-                     fk.is_not_for_replication,rs.name,rt.name
+                     fk.is_not_for_replication,fk.is_disabled,rs.name,rt.name
             ORDER BY fk.name
             """;
         await using (var command = new SqlCommand(foreignKeys, connection))
@@ -192,21 +261,30 @@ public sealed class SqlServerProvider : IDatabaseProvider
             await using var reader = await command.ExecuteReaderAsync(cancellationToken);
             while (await reader.ReadAsync(cancellationToken))
             {
-                _ = reader.GetBoolean(3);
+                var notTrusted = reader.GetBoolean(3);
                 var notForReplication = reader.GetBoolean(4) ? " NOT FOR REPLICATION" : "";
-                var referenced = SqlIdentifiers.QuoteSqlServer(reader.GetString(5)) + "." + SqlIdentifiers.QuoteSqlServer(reader.GetString(6));
+                var referenced = SqlIdentifiers.QuoteSqlServer(reader.GetString(6)) + "." + SqlIdentifiers.QuoteSqlServer(reader.GetString(7));
                 var delete = ReferentialAction(reader.GetString(1), "DELETE");
                 var update = ReferentialAction(reader.GetString(2), "UPDATE");
-                constraints.Add($"CONSTRAINT {SqlIdentifiers.QuoteSqlServer(reader.GetString(0))} FOREIGN KEY{notForReplication} ({reader.GetString(7)}) REFERENCES {referenced} ({reader.GetString(8)}){delete}{update}");
+                var name = reader.GetString(0);
+                var definition = $"CONSTRAINT {SqlIdentifiers.QuoteSqlServer(name)} FOREIGN KEY{notForReplication} ({reader.GetString(8)}) REFERENCES {referenced} ({reader.GetString(9)}){delete}{update}";
+                if (notTrusted || reader.GetBoolean(5))
+                {
+                    var fullName = SqlIdentifiers.QuoteSqlServer(schema) + "." + SqlIdentifiers.QuoteSqlServer(table);
+                    var validation = notTrusted ? "NOCHECK" : "CHECK";
+                    postCreateStatements.Add($"ALTER TABLE {fullName} WITH {validation} ADD {definition};");
+                    if (reader.GetBoolean(5)) postCreateStatements.Add($"ALTER TABLE {fullName} NOCHECK CONSTRAINT {SqlIdentifiers.QuoteSqlServer(name)};");
+                }
+                else constraints.Add(definition);
             }
         }
         return constraints;
     }
 
-    private static async Task<List<string>> ReadIndexesAsync(SqlConnection connection, string schema, string table, CancellationToken cancellationToken)
+    private static async Task<List<string>> ReadIndexesAsync(SqlConnection connection, string schema, string table, List<string> postCreateStatements, CancellationToken cancellationToken)
     {
         const string query = """
-            SELECT i.name, i.type_desc, i.is_unique, i.has_filter, i.filter_definition,
+            SELECT i.name, i.type_desc, i.is_unique, i.has_filter, i.filter_definition, i.is_disabled,
                    STRING_AGG(CASE WHEN ic.key_ordinal>0 THEN QUOTENAME(c.name) + CASE WHEN ic.is_descending_key=1 THEN N' DESC' ELSE N' ASC' END END, N', ')
                        WITHIN GROUP (ORDER BY ic.index_column_id),
                    STRING_AGG(CASE WHEN ic.is_included_column=1 THEN QUOTENAME(c.name) END, N', ')
@@ -218,7 +296,7 @@ public sealed class SqlServerProvider : IDatabaseProvider
             JOIN sys.columns c ON c.object_id=ic.object_id AND c.column_id=ic.column_id
             WHERE s.name=@schema AND t.name=@table AND i.index_id>0 AND i.is_primary_key=0 AND i.is_unique_constraint=0
                   AND i.is_hypothetical=0 AND i.type IN (1,2) AND i.name IS NOT NULL
-            GROUP BY i.name,i.type_desc,i.is_unique,i.has_filter,i.filter_definition
+            GROUP BY i.name,i.type_desc,i.is_unique,i.has_filter,i.filter_definition,i.is_disabled
             ORDER BY i.name
             """;
         var indexes = new List<string>();
@@ -230,9 +308,12 @@ public sealed class SqlServerProvider : IDatabaseProvider
         {
             var unique = reader.GetBoolean(2) ? "UNIQUE " : "";
             var clustered = reader.GetString(1) == "CLUSTERED" ? "CLUSTERED" : "NONCLUSTERED";
-            var includes = reader.IsDBNull(6) ? "" : $" INCLUDE ({reader.GetString(6)})";
+            var includes = reader.IsDBNull(7) ? "" : $" INCLUDE ({reader.GetString(7)})";
             var filter = reader.GetBoolean(3) && !reader.IsDBNull(4) ? $" WHERE {reader.GetString(4)}" : "";
-            indexes.Add($"CREATE {unique}{clustered} INDEX {SqlIdentifiers.QuoteSqlServer(reader.GetString(0))} ON {SqlIdentifiers.QuoteSqlServer(schema)}.{SqlIdentifiers.QuoteSqlServer(table)} ({reader.GetString(5)}){includes}{filter};");
+            var name = reader.GetString(0);
+            var fullName = SqlIdentifiers.QuoteSqlServer(schema) + "." + SqlIdentifiers.QuoteSqlServer(table);
+            indexes.Add($"CREATE {unique}{clustered} INDEX {SqlIdentifiers.QuoteSqlServer(name)} ON {fullName} ({reader.GetString(6)}){includes}{filter};");
+            if (reader.GetBoolean(5)) postCreateStatements.Add($"ALTER INDEX {SqlIdentifiers.QuoteSqlServer(name)} ON {fullName} DISABLE;");
         }
         return indexes;
     }

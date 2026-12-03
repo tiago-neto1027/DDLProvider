@@ -87,6 +87,23 @@ try {
     $databasePayload = ($databaseResponse.result.content | ForEach-Object { $_.text }) -join "`n"
     if ($databasePayload -notmatch '"Data":\[\]') { throw "show_databases did not return an empty configured database list." }
 
+    $toolCalls = @(
+        @{ Name = "show_tables"; Arguments = @{ databaseId = "missing-smoke-database"; names = @("users") } },
+        @{ Name = "show_procedures"; Arguments = @{ databaseId = "missing-smoke-database"; names = @("get_user") } },
+        @{ Name = "show_functions"; Arguments = @{ databaseId = "missing-smoke-database"; names = @("user_count") } },
+        @{ Name = "get_ddl_chunk"; Arguments = @{ databaseId = "missing-smoke-database"; objectType = "procedure"; name = "get_user"; chunkIndex = 0; expectedHash = ("0" * 64) } }
+    )
+    $requestId = 5
+    foreach ($toolCall in $toolCalls) {
+        Send-Message @{ jsonrpc = "2.0"; id = $requestId; method = "tools/call"; params = @{ name = $toolCall.Name; arguments = $toolCall.Arguments } }
+        $toolResponse = Read-Message
+        if ($toolResponse.id -ne $requestId -or $toolResponse.error -or -not $toolResponse.result) { throw "Tool '$($toolCall.Name)' returned a protocol error." }
+        $toolPayload = ($toolResponse.result.content | ForEach-Object { $_.text }) -join "`n"
+        if ([string]::IsNullOrWhiteSpace($toolPayload) -or $toolPayload -notmatch 'not configured') { throw "Tool '$($toolCall.Name)' returned an unexpected response for an unknown database ID." }
+        if ($toolPayload -match "Password=|User Id=|Server=") { throw "Tool '$($toolCall.Name)' response exposed connection-string data." }
+        $requestId++
+    }
+
     $process.StandardInput.Close()
     if (-not $process.WaitForExit(10000)) { throw "MCP process did not stop after STDIO input was closed." }
     $stderr = $process.StandardError.ReadToEnd()

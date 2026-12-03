@@ -32,7 +32,7 @@ The v1 release will be a per-user Windows x64 installer. It will not require adm
 
    Compare the displayed hash with the release's `.sha256` value before running the installer.
 
-3. Run the installer for the current user. It installs under `%LOCALAPPDATA%\Programs\DatabaseDdlMcp` and launches the guided setup.
+3. Run the installer for the current user. It installs under `%LOCALAPPDATA%\Programs\DatabaseDdlMcp` without administrator rights. Start **Database DDL MCP → Setup** from the Start menu to configure it.
 4. Choose **Add or update a database**. Enter a stable ID, display name, provider and connection string. The connection-string prompt does not echo input. Setup tests the connection and metadata access before saving the credential and configuration.
 5. Add each database this user needs. Choose **Run doctor** to recheck all entries. Choose **Register in Codex** to add the MCP server through the Codex CLI, then restart Codex.
 
@@ -78,7 +78,7 @@ Inline DDL is limited to 4,000 Unicode characters per tool response. A larger de
 
 Create dedicated database accounts and avoid administrative accounts.
 
-- SQL Server metadata visibility requires appropriate permissions such as `VIEW DEFINITION` at the narrowest needed scope. The provider reads system metadata and module definitions; it does not select table rows.
+- SQL Server 2017 or later is required. Metadata visibility requires appropriate permissions such as `VIEW DEFINITION` at the narrowest needed scope. The provider reads system metadata and module definitions; it does not select table rows.
 - MySQL requires permissions to list objects and run the native `SHOW CREATE` statements. Depending on server version and grants, stored routine definitions may also require `SHOW_ROUTINE`.
 - Network access is needed from the machine running the MCP process to each configured database. Codex shell access is not required for this connection.
 
@@ -106,17 +106,18 @@ Run diagnostics at any time:
 
 Updates are manual; the application does not check for or download updates in the background. Download the new installer from GitHub, verify its SHA-256, close Codex, and run it. The installer keeps the JSON and Credential Manager entries. If replacement or validation fails, it restores the previous application files. Future local configuration migrations must keep a backup; database schema migrations are not applicable because there is no catalog table.
 
-The uninstaller removes the installed program, local JSON, credentials referenced by this application and its Codex MCP entry. It leaves other Codex MCP entries and unrelated Credential Manager items alone. Close Codex before uninstalling.
+The uninstaller removes the installed program, local JSON, credentials referenced by this application and its Codex MCP entry. It leaves other Codex MCP entries and unrelated Credential Manager items alone. If it cannot verify or remove its Codex entry, it leaves the JSON and credentials in place and asks whether to remove program files anyway. Close Codex before uninstalling.
 
 ## Build and tests
 
-Requirements for development are the .NET 10 SDK and Docker Desktop for integration tests.
+Requirements for development are the .NET 10 SDK, NSIS 3.13 for the installer, and Docker Desktop for integration tests.
 
 ```powershell
 dotnet restore
 dotnet build DDLProvider.csproj -c Release
 dotnet test tests\DDLProvider.Tests\DDLProvider.Tests.csproj -c Release
 .\scripts\smoke-stdio.ps1
+.\tests\installer-smoke.ps1
 ```
 
 Integration tests are skipped by default. With Docker Desktop running:
@@ -126,15 +127,15 @@ $env:RUN_DB_INTEGRATION_TESTS = "1"
 dotnet test tests\DDLProvider.Tests\DDLProvider.Tests.csproj -c Release
 ```
 
-The tests use disposable MySQL and SQL Server containers and cover inventory, DDL, missing objects, insufficient permissions and unavailable definitions.
+The tests use disposable MySQL and SQL Server containers and cover inventory, DDL, missing objects, insufficient permissions and unavailable definitions. `installer-smoke.ps1` runs a clean install, a deliberately failed update and rollback, a successful update, cancels the setup wizard before installation, and removes the isolated test install. It uses unique paths, registry keys, Start menu shortcuts and a temporary configuration file.
 
-To build the standalone installer, install Inno Setup 6, then run:
+To build the self-contained Windows x64 installer, install NSIS 3.13 and run:
 
 ```powershell
 .\scripts\build-release.ps1 -Version 1.0.0
 ```
 
-The script publishes self-contained Windows x64 files, compiles the per-user installer and writes a SHA-256 file for the installer. Releases are not Authenticode-signed.
+The script publishes self-contained Windows x64 files, compiles the per-user installer with NSIS and writes a SHA-256 file for the installer. The NSIS installer uses the zlib compression module; its license notice is included in the installation. Releases are not Authenticode-signed.
 
 ## License
 

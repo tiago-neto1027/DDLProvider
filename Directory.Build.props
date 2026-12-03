@@ -1,0 +1,7 @@
+<Project>
+  <PropertyGroup>
+    <!-- Git SHA-256 repositories currently produce revision IDs that SourceLink cannot validate. -->
+    <EnableSourceControlManagerQueries>false</EnableSourceControlManagerQueries>
+    <PublishRepositoryUrl>false</PublishRepositoryUrl>
+  </PropertyGroup>
+</Project>

@@ -173,12 +173,12 @@ public sealed class ConfigurationTests
         var tools = new DatabaseTools(new DatabaseConfigurationService(settings, registry, secrets), registry, NullLogger<DatabaseTools>.Instance);
 
         var inventory = await tools.ShowTables("sales", null, CancellationToken.None);
-        var exact = await tools.ShowTables("sales", ["orders", "ORDERS", "missing"], CancellationToken.None);
+        var exact = await tools.ShowTables("sales", ["orders", "ORDERS", "missing", "orders; DROP TABLE orders"], CancellationToken.None);
 
         Assert.Equal("inventory", inventory.Data!.Mode);
         Assert.All(inventory.Data.Objects, item => Assert.Null(item.Ddl));
         Assert.Equal("CREATE TABLE orders (id int);", Assert.Single(exact.Data!.Objects).Ddl);
-        Assert.Equal(new[] { "ORDERS", "missing" }, exact.Data.MissingNames);
+        Assert.Equal(new[] { "ORDERS", "missing", "orders; DROP TABLE orders" }, exact.Data.MissingNames);
     }
 
     [Fact]

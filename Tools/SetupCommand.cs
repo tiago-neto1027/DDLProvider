@@ -323,7 +323,8 @@ public static class UninstallCleanupCommand
         }
         catch
         {
-            Console.Error.WriteLine("Could not remove the Codex MCP entry automatically. It may be removed later with: codex mcp remove database-ddl-mcp");
+            Console.Error.WriteLine("Could not verify or remove the Codex MCP entry. Configuration and credentials were left unchanged. Check that the Codex CLI is available, then retry uninstall or remove the entry manually with: codex mcp remove database-ddl-mcp");
+            return 1;
         }
 
         var configPath = SettingsLoader.ResolveConfigPath();

@@ -111,6 +111,10 @@ public sealed class DatabaseTools(
         {
             return ToolResponse<DdlChunkResult>.Fail(ex.Message);
         }
+        catch (NotSupportedException ex)
+        {
+            return ToolResponse<DdlChunkResult>.Fail(ex.Message);
+        }
         catch (Exception ex)
         {
             LogFailure("get_ddl_chunk", ex);
@@ -178,6 +182,10 @@ public sealed class DatabaseTools(
             return ToolResponse<ObjectQueryResult>.Ok(new ObjectQueryResult(entry.Id, kind.ToString(), "ddl", objects, missing, unavailable));
         }
         catch (ConfigurationException ex)
+        {
+            return ToolResponse<ObjectQueryResult>.Fail(ex.Message);
+        }
+        catch (NotSupportedException ex)
         {
             return ToolResponse<ObjectQueryResult>.Fail(ex.Message);
         }

@@ -1,3 +1,4 @@
+using System.Text;
 using System.Text.RegularExpressions;
 
 namespace DatabaseDdlMcp.Providers;
@@ -19,6 +20,25 @@ internal static class SqlIdentifiers
 
     public static string[] ParseSqlServerObjectName(string value)
     {
+        if (value.Length > 0 && value[0] == '[')
+        {
+            var position = 0;
+            var schema = ReadBracketedPart(value, ref position);
+            if (position >= value.Length || value[position++] != '.')
+            {
+                throw new InvalidOperationException("SQL Server object names must be schema-qualified.");
+            }
+
+            var name = ReadBracketedPart(value, ref position);
+            if (position != value.Length)
+            {
+                throw new InvalidOperationException("SQL Server object name contains invalid qualification syntax.");
+            }
+
+            ValidateSqlServerPart(schema, name);
+            return [schema, name];
+        }
+
         var separator = value.IndexOf('.');
         if (separator <= 0 || separator == value.Length - 1)
         {
@@ -26,12 +46,52 @@ internal static class SqlIdentifiers
         }
 
         var parts = new[] { value[..separator], value[(separator + 1)..] };
-        if (parts.Any(part => part.Length > 128 || part.Contains('\0')))
+        ValidateSqlServerPart(parts[0], parts[1]);
+        return parts;
+    }
+
+    public static string FormatSqlServerObjectName(string schema, string name) =>
+        schema.Contains('.', StringComparison.Ordinal) || (schema.Length > 0 && schema[0] == '[')
+            ? $"{QuoteSqlServer(schema)}.{QuoteSqlServer(name)}"
+            : $"{schema}.{name}";
+
+    private static void ValidateSqlServerPart(string schema, string name)
+    {
+        if (string.IsNullOrEmpty(schema) || string.IsNullOrEmpty(name) ||
+            schema.Length > 128 || name.Length > 128 || schema.Contains('\0') || name.Contains('\0'))
         {
             throw new InvalidOperationException("SQL Server object name contains an invalid identifier.");
         }
+    }
 
-        return parts;
+    private static string ReadBracketedPart(string value, ref int position)
+    {
+        if (position >= value.Length || value[position++] != '[')
+        {
+            throw new InvalidOperationException("SQL Server object name contains invalid qualification syntax.");
+        }
+
+        var result = new StringBuilder();
+        while (position < value.Length)
+        {
+            var character = value[position++];
+            if (character != ']')
+            {
+                result.Append(character);
+                continue;
+            }
+
+            if (position < value.Length && value[position] == ']')
+            {
+                result.Append(']');
+                position++;
+                continue;
+            }
+
+            return result.ToString();
+        }
+
+        throw new InvalidOperationException("SQL Server object name contains an unterminated quoted identifier.");
     }
 
     public static string ValidateMySqlObjectName(string value)

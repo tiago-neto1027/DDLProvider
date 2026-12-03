@@ -108,6 +108,16 @@ public sealed class ProviderIntegrationTests
                     CONSTRAINT CK_Child_Label CHECK (LEN(Label)>0)
                 );
                 CREATE INDEX IX_Child_Label ON app.Child(Label);
+                CREATE TABLE app.Untrusted (Id int NOT NULL, ParentId int NULL);
+                ALTER TABLE app.Untrusted WITH NOCHECK ADD CONSTRAINT CK_Untrusted_Id CHECK (Id >= 0);
+                ALTER TABLE app.Untrusted NOCHECK CONSTRAINT CK_Untrusted_Id;
+                ALTER TABLE app.Untrusted WITH NOCHECK ADD CONSTRAINT FK_Untrusted_Parent FOREIGN KEY (ParentId) REFERENCES app.Parent(Id);
+                CREATE INDEX IX_Untrusted_Parent ON app.Untrusted(ParentId);
+                ALTER INDEX IX_Untrusted_Parent ON app.Untrusted DISABLE;
+                CREATE TABLE app.SpecialIndex (Id int NOT NULL);
+                CREATE NONCLUSTERED COLUMNSTORE INDEX NCCI_SpecialIndex ON app.SpecialIndex(Id);
+                EXEC('CREATE SCHEMA [ops.v2]');
+                CREATE TABLE [ops.v2].[Order.Closed] (Id int NOT NULL);
                 EXEC('CREATE PROCEDURE app.GetChild AS SELECT Id, Label FROM app.Child');
                 EXEC('CREATE FUNCTION app.CountChild() RETURNS int AS BEGIN RETURN (SELECT COUNT(*) FROM app.Child); END');
                 EXEC('CREATE PROCEDURE app.HiddenProcedure WITH ENCRYPTION AS SELECT 1');
@@ -121,6 +131,8 @@ public sealed class ProviderIntegrationTests
         var functions = await provider.ListObjectsAsync(builder.ConnectionString, DatabaseObjectKind.Function, CancellationToken.None);
 
         Assert.Contains("app.Child", tables);
+        Assert.Contains("app.Untrusted", tables);
+        Assert.Contains("[ops.v2].[Order.Closed]", tables);
         Assert.Contains("app.GetChild", procedures);
         Assert.Contains("app.HiddenProcedure", procedures);
         Assert.Contains("app.CountChild", functions);
@@ -129,6 +141,14 @@ public sealed class ProviderIntegrationTests
         Assert.Contains("FOREIGN KEY", ddl);
         Assert.Contains("CHECK", ddl);
         Assert.Contains("CREATE NONCLUSTERED INDEX", ddl);
+        var untrustedDdl = await provider.GetObjectDdlAsync(builder.ConnectionString, DatabaseObjectKind.Table, "app.Untrusted", CancellationToken.None);
+        Assert.Contains("WITH NOCHECK ADD CONSTRAINT [CK_Untrusted_Id] CHECK", untrustedDdl);
+        Assert.Contains("NOCHECK CONSTRAINT [CK_Untrusted_Id]", untrustedDdl);
+        Assert.Contains("WITH NOCHECK ADD CONSTRAINT [FK_Untrusted_Parent] FOREIGN KEY", untrustedDdl);
+        Assert.Contains("ALTER INDEX [IX_Untrusted_Parent] ON [app].[Untrusted] DISABLE", untrustedDdl);
+        var dottedNameDdl = await provider.GetObjectDdlAsync(builder.ConnectionString, DatabaseObjectKind.Table, "[ops.v2].[Order.Closed]", CancellationToken.None);
+        Assert.Contains("CREATE TABLE [ops.v2].[Order.Closed]", dottedNameDdl);
+        await Assert.ThrowsAsync<NotSupportedException>(() => provider.GetObjectDdlAsync(builder.ConnectionString, DatabaseObjectKind.Table, "app.SpecialIndex", CancellationToken.None));
         Assert.Contains("CREATE PROCEDURE app.GetChild", await provider.GetObjectDdlAsync(builder.ConnectionString, DatabaseObjectKind.Procedure, "app.GetChild", CancellationToken.None));
         Assert.Contains("CREATE FUNCTION app.CountChild", await provider.GetObjectDdlAsync(builder.ConnectionString, DatabaseObjectKind.Function, "app.CountChild", CancellationToken.None));
         Assert.Null(await provider.GetObjectDdlAsync(builder.ConnectionString, DatabaseObjectKind.Procedure, "app.HiddenProcedure", CancellationToken.None));
